@@ -1,0 +1,139 @@
+/**********************************************************************
+ * Job: LOAD_CUST_DIM_SCD2
+ * Difficulty: MEDIUM
+ * Description: SCD Type 2 merge for the customer dimension.
+ *              Detects changes in name, address, segment, and contact
+ *              fields. Expires old records and inserts new versions.
+ * Schedule: Daily at 07:00 UTC (after staging loads)
+ * Source: EDW_STG.CUST_MASTER_STG
+ * Target: EDW_CORE.CUST_DIM
+ **********************************************************************/
+
+.LOGON ${TDSERVER}/${TDUSER},${TDPASSWORD};
+
+DATABASE EDW_CORE;
+
+/* Step 1: Create volatile table with incoming changes */
+CREATE VOLATILE TABLE VT_CUST_CHANGES AS (
+    SEL
+        stg.CUST_ID,
+        stg.CUST_NM,
+        stg.CUST_FIRST_NM,
+        stg.CUST_LAST_NM,
+        stg.CUST_TYPE_CD,
+        stg.CUST_SEGMENT,
+        stg.ADDR_LINE_1,
+        stg.ADDR_LINE_2,
+        stg.CITY_NM,
+        stg.STATE_CD,
+        stg.ZIP_CD,
+        stg.COUNTRY_CD,
+        stg.PHONE_NUM,
+        stg.EMAIL_ADDR,
+        stg.ACCT_OPEN_DT,
+        stg.CUST_SINCE_DT
+    FROM EDW_STG.CUST_MASTER_STG stg
+    INNER JOIN EDW_CORE.CUST_DIM dim
+        ON stg.CUST_ID = dim.CUST_ID
+        AND dim.CURR_IND = 1
+    WHERE (
+        COALESCE(stg.CUST_NM, '') <> COALESCE(dim.CUST_NM, '')
+        OR COALESCE(stg.ADDR_LINE_1, '') <> COALESCE(dim.ADDR_LINE_1, '')
+        OR COALESCE(stg.CITY_NM, '') <> COALESCE(dim.CITY_NM, '')
+        OR COALESCE(stg.STATE_CD, '') <> COALESCE(dim.STATE_CD, '')
+        OR COALESCE(stg.ZIP_CD, '') <> COALESCE(dim.ZIP_CD, '')
+        OR COALESCE(stg.CUST_SEGMENT, '') <> COALESCE(dim.CUST_SEGMENT, '')
+        OR COALESCE(stg.PHONE_NUM, '') <> COALESCE(dim.PHONE_NUM, '')
+        OR COALESCE(stg.EMAIL_ADDR, '') <> COALESCE(dim.EMAIL_ADDR, '')
+    )
+) WITH DATA ON COMMIT PRESERVE ROWS;
+
+.IF ERRORCODE <> 0 THEN .QUIT 12;
+
+/* Step 2: Expire current records that have changes */
+UPDATE EDW_CORE.CUST_DIM
+SET EFF_END_DT = DATE - 1,
+    CURR_IND = 0,
+    LOAD_DT = DATE,
+    LOAD_TS = CURRENT_TIMESTAMP(6)
+WHERE CUST_ID IN (SEL CUST_ID FROM VT_CUST_CHANGES)
+  AND CURR_IND = 1;
+
+.IF ERRORCODE <> 0 THEN .QUIT 12;
+
+/* Step 3: Insert new versions for changed records */
+INSERT INTO EDW_CORE.CUST_DIM
+(CUST_SK, CUST_ID, CUST_NM, CUST_FIRST_NM, CUST_LAST_NM,
+ CUST_TYPE_CD, CUST_SEGMENT, ADDR_LINE_1, ADDR_LINE_2,
+ CITY_NM, STATE_CD, ZIP_CD, COUNTRY_CD,
+ PHONE_NUM, EMAIL_ADDR, ACCT_OPEN_DT, CUST_SINCE_DT,
+ EFF_START_DT, EFF_END_DT, CURR_IND, LOAD_DT, LOAD_TS)
+SEL
+    (SEL COALESCE(MAX(CUST_SK), 0) FROM EDW_CORE.CUST_DIM) + ROW_NUMBER() OVER (ORDER BY chg.CUST_ID),
+    chg.CUST_ID,
+    chg.CUST_NM,
+    chg.CUST_FIRST_NM,
+    chg.CUST_LAST_NM,
+    chg.CUST_TYPE_CD,
+    chg.CUST_SEGMENT,
+    chg.ADDR_LINE_1,
+    chg.ADDR_LINE_2,
+    chg.CITY_NM,
+    chg.STATE_CD,
+    chg.ZIP_CD,
+    chg.COUNTRY_CD,
+    chg.PHONE_NUM,
+    chg.EMAIL_ADDR,
+    chg.ACCT_OPEN_DT,
+    chg.CUST_SINCE_DT,
+    DATE,                     /* EFF_START_DT = today */
+    DATE '9999-12-31',        /* EFF_END_DT = open-ended */
+    1,                        /* CURR_IND */
+    DATE,
+    CURRENT_TIMESTAMP(6)
+FROM VT_CUST_CHANGES chg;
+
+.IF ERRORCODE <> 0 THEN .QUIT 12;
+
+/* Step 4: Insert brand-new customers (not in dimension yet) */
+INSERT INTO EDW_CORE.CUST_DIM
+(CUST_SK, CUST_ID, CUST_NM, CUST_FIRST_NM, CUST_LAST_NM,
+ CUST_TYPE_CD, CUST_SEGMENT, ADDR_LINE_1, ADDR_LINE_2,
+ CITY_NM, STATE_CD, ZIP_CD, COUNTRY_CD,
+ PHONE_NUM, EMAIL_ADDR, ACCT_OPEN_DT, CUST_SINCE_DT,
+ EFF_START_DT, EFF_END_DT, CURR_IND, LOAD_DT, LOAD_TS)
+SEL
+    (SEL COALESCE(MAX(CUST_SK), 0) FROM EDW_CORE.CUST_DIM) + ROW_NUMBER() OVER (ORDER BY stg.CUST_ID),
+    stg.CUST_ID,
+    stg.CUST_NM,
+    stg.CUST_FIRST_NM,
+    stg.CUST_LAST_NM,
+    stg.CUST_TYPE_CD,
+    stg.CUST_SEGMENT,
+    stg.ADDR_LINE_1,
+    stg.ADDR_LINE_2,
+    stg.CITY_NM,
+    stg.STATE_CD,
+    stg.ZIP_CD,
+    stg.COUNTRY_CD,
+    stg.PHONE_NUM,
+    stg.EMAIL_ADDR,
+    stg.ACCT_OPEN_DT,
+    stg.CUST_SINCE_DT,
+    DATE,
+    DATE '9999-12-31',
+    1,
+    DATE,
+    CURRENT_TIMESTAMP(6)
+FROM EDW_STG.CUST_MASTER_STG stg
+WHERE stg.CUST_ID NOT IN (SEL CUST_ID FROM EDW_CORE.CUST_DIM);
+
+.IF ERRORCODE <> 0 THEN .QUIT 12;
+
+/* Step 5: Collect stats */
+COLLECT STATISTICS ON EDW_CORE.CUST_DIM COLUMN (CUST_SK);
+COLLECT STATISTICS ON EDW_CORE.CUST_DIM COLUMN (CUST_ID);
+COLLECT STATISTICS ON EDW_CORE.CUST_DIM COLUMN (CURR_IND);
+
+.LOGOFF;
+.QUIT 0;

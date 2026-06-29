@@ -1,0 +1,51 @@
+/**********************************************************************
+ * Job: LOAD_ACCT_BALANCE
+ * Difficulty: EASY
+ * Description: Full replace of daily account balance staging table.
+ *              Truncate-and-reload pattern from source system feed.
+ * Schedule: Daily at 04:00 UTC
+ * Source: EDW_STG.ACCT_BALANCE_FEED (flat file loaded by TPT)
+ * Target: EDW_STG.ACCT_BALANCE_STG
+ **********************************************************************/
+
+.LOGON ${TDSERVER}/${TDUSER},${TDPASSWORD};
+
+DATABASE EDW_STG;
+
+/* Step 1: Delete existing records for today's feed */
+DELETE FROM EDW_STG.ACCT_BALANCE_STG
+WHERE BAL_DT = DATE;
+
+.IF ERRORCODE <> 0 THEN .QUIT 12;
+
+/* Step 2: Insert from feed table (loaded by TPT prior to this job) */
+INSERT INTO EDW_STG.ACCT_BALANCE_STG
+(ACCT_ID, BAL_DT, LEDGER_BAL, AVAIL_BAL, HOLD_AMT,
+ ACCT_STATUS_CD, SRC_SYS_CD, LOAD_DT, LOAD_TS)
+SEL
+    CAST(ACCT_ID AS INTEGER),
+    CAST(BAL_DT AS DATE FORMAT 'YYYY-MM-DD'),
+    CAST(LEDGER_BAL AS DECIMAL(15,2)),
+    CAST(AVAIL_BAL AS DECIMAL(15,2)),
+    ZEROIFNULL(CAST(HOLD_AMT AS DECIMAL(15,2))),
+    ACCT_STATUS_CD,
+    'CBS',  /* Core Banking System */
+    DATE,
+    CURRENT_TIMESTAMP(6)
+FROM EDW_STG.ACCT_BALANCE_FEED
+WHERE ACCT_ID IS NOT NULL
+  AND BAL_DT IS NOT NULL;
+
+.IF ERRORCODE <> 0 THEN .QUIT 12;
+
+/* Step 3: Row count validation */
+SEL 'TARGET_COUNT' AS CHECK_NM, COUNT(*) AS ROW_CNT 
+FROM EDW_STG.ACCT_BALANCE_STG 
+WHERE BAL_DT = DATE;
+
+.IF ERRORCODE <> 0 THEN .QUIT 4;
+
+COLLECT STATISTICS ON EDW_STG.ACCT_BALANCE_STG COLUMN (ACCT_ID, BAL_DT);
+
+.LOGOFF;
+.QUIT 0;

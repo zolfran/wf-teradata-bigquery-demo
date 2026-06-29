@@ -1,0 +1,27 @@
+-- Teradata DDL: EDW_CORE.ACCT_TXNS_DAILY
+-- Daily account transaction summary (fact table)
+-- Difficulty: EASY
+
+CREATE SET TABLE EDW_CORE.ACCT_TXNS_DAILY, NO FALLBACK,
+     NO BEFORE JOURNAL,
+     NO AFTER JOURNAL,
+     CHECKSUM = DEFAULT,
+     DEFAULT MERGEBLOCKRATIO
+     (
+      ACCT_ID          INTEGER NOT NULL,
+      TXN_DT           DATE FORMAT 'YYYY-MM-DD' NOT NULL,
+      TXN_TYPE_CD      CHAR(3) CHARACTER SET LATIN NOT CASESPECIFIC,
+      TXN_CNT          INTEGER,
+      TXN_AMT          DECIMAL(15,2),
+      DEBIT_AMT        DECIMAL(15,2),
+      CREDIT_AMT       DECIMAL(15,2),
+      NET_AMT          DECIMAL(15,2),
+      LOAD_DT          DATE FORMAT 'YYYY-MM-DD',
+      LOAD_TS          TIMESTAMP(6)
+     )
+PRIMARY INDEX (ACCT_ID)
+PARTITION BY RANGE_N(TXN_DT BETWEEN DATE '2015-01-01' AND DATE '2030-12-31' EACH INTERVAL '1' MONTH);
+
+COMMENT ON TABLE EDW_CORE.ACCT_TXNS_DAILY IS 'Daily aggregated transaction counts and amounts per account.';
+COMMENT ON COLUMN EDW_CORE.ACCT_TXNS_DAILY.ACCT_ID IS 'Account identifier from core banking system.';
+COMMENT ON COLUMN EDW_CORE.ACCT_TXNS_DAILY.TXN_TYPE_CD IS 'Transaction type: POS, ATM, ACH, WIR, CHK.';

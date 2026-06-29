@@ -1,0 +1,109 @@
+/**********************************************************************
+ * Job: LOAD_LOAN_PORTFOLIO_MONTHLY
+ * Difficulty: MEDIUM
+ * Description: Monthly snapshot of the loan portfolio.
+ *              Joins loan master with payment history and collateral
+ *              tables to produce a point-in-time view. Includes
+ *              delinquency classification and LTV calculation.
+ * Schedule: 1st of each month at 08:00 UTC
+ * Sources: EDW_STG.LOAN_MASTER_STG, EDW_STG.LOAN_PAYMENT_HIST,
+ *          EDW_STG.COLLATERAL_STG, EDW_CORE.CUST_DIM
+ * Target: EDW_CORE.LOAN_PORTFOLIO_MONTHLY
+ **********************************************************************/
+
+.LOGON ${TDSERVER}/${TDUSER},${TDPASSWORD};
+
+DATABASE EDW_CORE;
+
+/* Determine snapshot date: last day of previous month */
+CREATE VOLATILE TABLE VT_PARAMS AS (
+    SEL ADD_MONTHS(DATE, 0) - EXTRACT(DAY FROM DATE) AS SNAPSHOT_DT
+) WITH DATA ON COMMIT PRESERVE ROWS;
+
+.IF ERRORCODE <> 0 THEN .QUIT 12;
+
+/* Delete existing snapshot for the period (idempotent) */
+DELETE FROM EDW_CORE.LOAN_PORTFOLIO_MONTHLY
+WHERE SNAPSHOT_DT = (SEL SNAPSHOT_DT FROM VT_PARAMS);
+
+.IF ERRORCODE <> 0 THEN .QUIT 12;
+
+/* Build monthly snapshot */
+INSERT INTO EDW_CORE.LOAN_PORTFOLIO_MONTHLY
+SEL
+    lm.LOAN_ID,
+    p.SNAPSHOT_DT,
+    lm.CUST_ID,
+    lm.PRODUCT_CD,
+    lm.LOAN_TYPE_CD,
+    lm.ORIGINATION_DT,
+    lm.MATURITY_DT,
+    lm.ORIGINAL_AMT,
+    /* Calculate outstanding balance from payments */
+    lm.ORIGINAL_AMT - ZEROIFNULL(pay.TOTAL_PRINCIPAL_PAID) AS OUTSTANDING_BAL,
+    lm.INTEREST_RATE,
+    lm.MONTHLY_PAYMENT_AMT AS PAYMENT_AMT,
+    /* Days past due calculation */
+    CASE 
+        WHEN pay.LAST_PAYMENT_DT IS NULL THEN
+            p.SNAPSHOT_DT - lm.FIRST_PAYMENT_DUE_DT
+        WHEN pay.LAST_PAYMENT_DT < ADD_MONTHS(p.SNAPSHOT_DT, -1) THEN
+            p.SNAPSHOT_DT - pay.LAST_PAYMENT_DT
+        ELSE 0
+    END AS DAYS_PAST_DUE,
+    /* Delinquency classification */
+    CASE
+        WHEN p.SNAPSHOT_DT - COALESCE(pay.LAST_PAYMENT_DT, lm.FIRST_PAYMENT_DUE_DT) <= 29 THEN 'CU'
+        WHEN p.SNAPSHOT_DT - COALESCE(pay.LAST_PAYMENT_DT, lm.FIRST_PAYMENT_DUE_DT) BETWEEN 30 AND 59 THEN '30'
+        WHEN p.SNAPSHOT_DT - COALESCE(pay.LAST_PAYMENT_DT, lm.FIRST_PAYMENT_DUE_DT) BETWEEN 60 AND 89 THEN '60'
+        WHEN p.SNAPSHOT_DT - COALESCE(pay.LAST_PAYMENT_DT, lm.FIRST_PAYMENT_DUE_DT) >= 90 THEN '90'
+        ELSE 'CU'
+    END AS DELINQUENCY_CD,
+    lm.RISK_RATING_CD,
+    ZEROIFNULL(col.COLLATERAL_VALUE) AS COLLATERAL_AMT,
+    /* LTV ratio */
+    CASE 
+        WHEN ZEROIFNULL(col.COLLATERAL_VALUE) > 0 THEN
+            (lm.ORIGINAL_AMT - ZEROIFNULL(pay.TOTAL_PRINCIPAL_PAID)) / col.COLLATERAL_VALUE
+        ELSE 0.0000
+    END AS LTV_RATIO,
+    lm.REGION_CD,
+    lm.BRANCH_ID,
+    lm.OFFICER_ID,
+    DATE AS LOAD_DT,
+    CURRENT_TIMESTAMP(6) AS LOAD_TS
+FROM EDW_STG.LOAN_MASTER_STG lm
+CROSS JOIN VT_PARAMS p
+LEFT JOIN (
+    /* Aggregate payment history up to snapshot date */
+    SEL 
+        LOAN_ID,
+        SUM(PRINCIPAL_AMT) AS TOTAL_PRINCIPAL_PAID,
+        MAX(PAYMENT_DT) AS LAST_PAYMENT_DT
+    FROM EDW_STG.LOAN_PAYMENT_HIST
+    WHERE PAYMENT_DT <= (SEL SNAPSHOT_DT FROM VT_PARAMS)
+      AND PAYMENT_STATUS_CD = 'A'  /* Applied */
+    GROUP BY LOAN_ID
+) pay ON lm.LOAN_ID = pay.LOAN_ID
+LEFT JOIN (
+    /* Latest collateral valuation */
+    SEL
+        LOAN_ID,
+        COLLATERAL_VALUE
+    FROM EDW_STG.COLLATERAL_STG
+    QUALIFY ROW_NUMBER() OVER (PARTITION BY LOAN_ID ORDER BY VALUATION_DT DESC) = 1
+) col ON lm.LOAN_ID = col.LOAN_ID
+WHERE lm.LOAN_STATUS_CD IN ('A', 'D')  /* Active or Delinquent */
+  AND lm.ORIGINATION_DT <= p.SNAPSHOT_DT;
+
+.IF ERRORCODE <> 0 THEN .QUIT 12;
+
+/* Collect stats */
+COLLECT STATISTICS ON EDW_CORE.LOAN_PORTFOLIO_MONTHLY COLUMN (LOAN_ID, SNAPSHOT_DT);
+COLLECT STATISTICS ON EDW_CORE.LOAN_PORTFOLIO_MONTHLY COLUMN (SNAPSHOT_DT);
+COLLECT STATISTICS ON EDW_CORE.LOAN_PORTFOLIO_MONTHLY COLUMN (DELINQUENCY_CD);
+
+.IF ERRORCODE <> 0 THEN .QUIT 4;
+
+.LOGOFF;
+.QUIT 0;

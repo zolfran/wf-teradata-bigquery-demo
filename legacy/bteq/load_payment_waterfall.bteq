@@ -1,0 +1,255 @@
+/**********************************************************************
+ * Job: LOAD_PAYMENT_WATERFALL
+ * Difficulty: HARD
+ * Description: Complex payment waterfall allocation logic.
+ *              Distributes incoming payments across multiple loan
+ *              obligations using priority rules (fees -> interest ->
+ *              principal -> escrow). Includes multi-pass logic with
+ *              recursive allocation and overpayment handling.
+ * Schedule: Daily at 09:00 UTC
+ * Sources: EDW_STG.PAYMENT_INCOMING_STG, EDW_STG.LOAN_MASTER_STG,
+ *          EDW_STG.FEE_SCHEDULE, EDW_STG.INTEREST_ACCRUAL
+ * Target: EDW_CORE.PAYMENT_ALLOCATION_DETAIL
+ **********************************************************************/
+
+.LOGON ${TDSERVER}/${TDUSER},${TDPASSWORD};
+
+DATABASE EDW_CORE;
+
+/* ============================================================
+   STEP 1: Snapshot today's incoming payments
+   ============================================================ */
+CREATE VOLATILE TABLE VT_PAYMENTS AS (
+    SEL
+        p.PAYMENT_ID,
+        p.LOAN_ID,
+        p.PAYMENT_DT,
+        p.PAYMENT_AMT,
+        p.PAYMENT_METHOD_CD,
+        p.PAYMENT_AMT AS REMAINING_AMT  /* Will be decremented */
+    FROM EDW_STG.PAYMENT_INCOMING_STG p
+    WHERE p.PAYMENT_DT = DATE - 1
+      AND p.PAYMENT_STATUS_CD = 'V'  /* Validated */
+) WITH DATA ON COMMIT PRESERVE ROWS;
+
+.IF ERRORCODE <> 0 THEN .QUIT 12;
+
+/* ============================================================
+   STEP 2: Build obligation schedule for each loan
+   ============================================================ */
+CREATE VOLATILE TABLE VT_OBLIGATIONS AS (
+    SEL
+        lm.LOAN_ID,
+        /* Priority 1: Outstanding fees */
+        ZEROIFNULL(fee.OUTSTANDING_FEE_AMT) AS FEE_DUE,
+        /* Priority 2: Accrued interest */
+        ZEROIFNULL(ia.ACCRUED_INTEREST) AS INTEREST_DUE,
+        /* Priority 3: Principal due */
+        lm.MONTHLY_PAYMENT_AMT 
+            - ZEROIFNULL(fee.OUTSTANDING_FEE_AMT) 
+            - ZEROIFNULL(ia.ACCRUED_INTEREST) AS PRINCIPAL_DUE,
+        /* Priority 4: Escrow */
+        ZEROIFNULL(lm.ESCROW_AMT) AS ESCROW_DUE
+    FROM EDW_STG.LOAN_MASTER_STG lm
+    INNER JOIN VT_PAYMENTS vp ON lm.LOAN_ID = vp.LOAN_ID
+    LEFT JOIN (
+        SEL LOAN_ID, SUM(FEE_AMT) AS OUTSTANDING_FEE_AMT
+        FROM EDW_STG.FEE_SCHEDULE
+        WHERE FEE_STATUS_CD = 'O'  /* Outstanding */
+        GROUP BY LOAN_ID
+    ) fee ON lm.LOAN_ID = fee.LOAN_ID
+    LEFT JOIN (
+        SEL LOAN_ID, SUM(DAILY_INTEREST) AS ACCRUED_INTEREST
+        FROM EDW_STG.INTEREST_ACCRUAL
+        WHERE ACCRUAL_DT BETWEEN ADD_MONTHS(DATE - 1, -1) AND DATE - 1
+          AND POSTED_IND = 0
+        GROUP BY LOAN_ID
+    ) ia ON lm.LOAN_ID = ia.LOAN_ID
+) WITH DATA ON COMMIT PRESERVE ROWS;
+
+.IF ERRORCODE <> 0 THEN .QUIT 12;
+
+/* ============================================================
+   STEP 3: Delete existing allocations for the date (idempotent)
+   ============================================================ */
+DELETE FROM EDW_CORE.PAYMENT_ALLOCATION_DETAIL
+WHERE ALLOCATION_DT = DATE - 1;
+
+.IF ERRORCODE <> 0 THEN .QUIT 12;
+
+/* ============================================================
+   STEP 4: Waterfall allocation - Priority 1: Fees
+   ============================================================ */
+INSERT INTO EDW_CORE.PAYMENT_ALLOCATION_DETAIL
+(PAYMENT_ID, LOAN_ID, ALLOCATION_DT, ALLOCATION_TYPE_CD, 
+ ALLOCATED_AMT, ALLOCATION_SEQ, LOAD_DT, LOAD_TS)
+SEL
+    vp.PAYMENT_ID,
+    vp.LOAN_ID,
+    vp.PAYMENT_DT,
+    'FEE',
+    CASE 
+        WHEN vp.REMAINING_AMT >= ob.FEE_DUE THEN ob.FEE_DUE
+        ELSE vp.REMAINING_AMT
+    END AS ALLOCATED_AMT,
+    1 AS ALLOCATION_SEQ,
+    DATE,
+    CURRENT_TIMESTAMP(6)
+FROM VT_PAYMENTS vp
+INNER JOIN VT_OBLIGATIONS ob ON vp.LOAN_ID = ob.LOAN_ID
+WHERE ob.FEE_DUE > 0
+  AND vp.REMAINING_AMT > 0;
+
+.IF ERRORCODE <> 0 THEN .QUIT 12;
+
+/* Update remaining amounts after fee allocation */
+UPDATE VT_PAYMENTS
+SET REMAINING_AMT = REMAINING_AMT - COALESCE(
+    (SEL ALLOCATED_AMT FROM EDW_CORE.PAYMENT_ALLOCATION_DETAIL alloc
+     WHERE alloc.PAYMENT_ID = VT_PAYMENTS.PAYMENT_ID
+       AND alloc.ALLOCATION_TYPE_CD = 'FEE'
+       AND alloc.ALLOCATION_DT = DATE - 1), 0);
+
+/* ============================================================
+   STEP 5: Waterfall allocation - Priority 2: Interest
+   ============================================================ */
+INSERT INTO EDW_CORE.PAYMENT_ALLOCATION_DETAIL
+(PAYMENT_ID, LOAN_ID, ALLOCATION_DT, ALLOCATION_TYPE_CD,
+ ALLOCATED_AMT, ALLOCATION_SEQ, LOAD_DT, LOAD_TS)
+SEL
+    vp.PAYMENT_ID,
+    vp.LOAN_ID,
+    vp.PAYMENT_DT,
+    'INT',
+    CASE
+        WHEN vp.REMAINING_AMT >= ob.INTEREST_DUE THEN ob.INTEREST_DUE
+        ELSE vp.REMAINING_AMT
+    END AS ALLOCATED_AMT,
+    2 AS ALLOCATION_SEQ,
+    DATE,
+    CURRENT_TIMESTAMP(6)
+FROM VT_PAYMENTS vp
+INNER JOIN VT_OBLIGATIONS ob ON vp.LOAN_ID = ob.LOAN_ID
+WHERE ob.INTEREST_DUE > 0
+  AND vp.REMAINING_AMT > 0;
+
+.IF ERRORCODE <> 0 THEN .QUIT 12;
+
+/* Update remaining after interest */
+UPDATE VT_PAYMENTS
+SET REMAINING_AMT = REMAINING_AMT - COALESCE(
+    (SEL ALLOCATED_AMT FROM EDW_CORE.PAYMENT_ALLOCATION_DETAIL alloc
+     WHERE alloc.PAYMENT_ID = VT_PAYMENTS.PAYMENT_ID
+       AND alloc.ALLOCATION_TYPE_CD = 'INT'
+       AND alloc.ALLOCATION_DT = DATE - 1), 0);
+
+/* ============================================================
+   STEP 6: Waterfall allocation - Priority 3: Principal
+   ============================================================ */
+INSERT INTO EDW_CORE.PAYMENT_ALLOCATION_DETAIL
+(PAYMENT_ID, LOAN_ID, ALLOCATION_DT, ALLOCATION_TYPE_CD,
+ ALLOCATED_AMT, ALLOCATION_SEQ, LOAD_DT, LOAD_TS)
+SEL
+    vp.PAYMENT_ID,
+    vp.LOAN_ID,
+    vp.PAYMENT_DT,
+    'PRN',
+    CASE
+        WHEN vp.REMAINING_AMT >= ob.PRINCIPAL_DUE THEN ob.PRINCIPAL_DUE
+        ELSE vp.REMAINING_AMT
+    END AS ALLOCATED_AMT,
+    3 AS ALLOCATION_SEQ,
+    DATE,
+    CURRENT_TIMESTAMP(6)
+FROM VT_PAYMENTS vp
+INNER JOIN VT_OBLIGATIONS ob ON vp.LOAN_ID = ob.LOAN_ID
+WHERE ob.PRINCIPAL_DUE > 0
+  AND vp.REMAINING_AMT > 0;
+
+.IF ERRORCODE <> 0 THEN .QUIT 12;
+
+/* Update remaining after principal */
+UPDATE VT_PAYMENTS
+SET REMAINING_AMT = REMAINING_AMT - COALESCE(
+    (SEL ALLOCATED_AMT FROM EDW_CORE.PAYMENT_ALLOCATION_DETAIL alloc
+     WHERE alloc.PAYMENT_ID = VT_PAYMENTS.PAYMENT_ID
+       AND alloc.ALLOCATION_TYPE_CD = 'PRN'
+       AND alloc.ALLOCATION_DT = DATE - 1), 0);
+
+/* ============================================================
+   STEP 7: Waterfall allocation - Priority 4: Escrow
+   ============================================================ */
+INSERT INTO EDW_CORE.PAYMENT_ALLOCATION_DETAIL
+(PAYMENT_ID, LOAN_ID, ALLOCATION_DT, ALLOCATION_TYPE_CD,
+ ALLOCATED_AMT, ALLOCATION_SEQ, LOAD_DT, LOAD_TS)
+SEL
+    vp.PAYMENT_ID,
+    vp.LOAN_ID,
+    vp.PAYMENT_DT,
+    'ESC',
+    CASE
+        WHEN vp.REMAINING_AMT >= ob.ESCROW_DUE THEN ob.ESCROW_DUE
+        ELSE vp.REMAINING_AMT
+    END AS ALLOCATED_AMT,
+    4 AS ALLOCATION_SEQ,
+    DATE,
+    CURRENT_TIMESTAMP(6)
+FROM VT_PAYMENTS vp
+INNER JOIN VT_OBLIGATIONS ob ON vp.LOAN_ID = ob.LOAN_ID
+WHERE ob.ESCROW_DUE > 0
+  AND vp.REMAINING_AMT > 0;
+
+.IF ERRORCODE <> 0 THEN .QUIT 12;
+
+/* ============================================================
+   STEP 8: Handle overpayments (remainder -> extra principal)
+   ============================================================ */
+UPDATE VT_PAYMENTS
+SET REMAINING_AMT = REMAINING_AMT - COALESCE(
+    (SEL ALLOCATED_AMT FROM EDW_CORE.PAYMENT_ALLOCATION_DETAIL alloc
+     WHERE alloc.PAYMENT_ID = VT_PAYMENTS.PAYMENT_ID
+       AND alloc.ALLOCATION_TYPE_CD = 'ESC'
+       AND alloc.ALLOCATION_DT = DATE - 1), 0);
+
+INSERT INTO EDW_CORE.PAYMENT_ALLOCATION_DETAIL
+(PAYMENT_ID, LOAN_ID, ALLOCATION_DT, ALLOCATION_TYPE_CD,
+ ALLOCATED_AMT, ALLOCATION_SEQ, LOAD_DT, LOAD_TS)
+SEL
+    vp.PAYMENT_ID,
+    vp.LOAN_ID,
+    vp.PAYMENT_DT,
+    'XPN',  /* Extra principal */
+    vp.REMAINING_AMT,
+    5 AS ALLOCATION_SEQ,
+    DATE,
+    CURRENT_TIMESTAMP(6)
+FROM VT_PAYMENTS vp
+WHERE vp.REMAINING_AMT > 0;
+
+.IF ERRORCODE <> 0 THEN .QUIT 12;
+
+/* ============================================================
+   STEP 9: Validation
+   ============================================================ */
+/* Total allocated must equal total payment */
+SEL
+    'ALLOCATION_BALANCE' AS CHECK_NM,
+    p.PAYMENT_ID,
+    p.PAYMENT_AMT AS EXPECTED,
+    COALESCE(a.TOTAL_ALLOCATED, 0) AS ACTUAL,
+    CASE WHEN p.PAYMENT_AMT = COALESCE(a.TOTAL_ALLOCATED, 0) THEN 'PASS' ELSE 'FAIL' END AS RESULT
+FROM VT_PAYMENTS p
+LEFT JOIN (
+    SEL PAYMENT_ID, SUM(ALLOCATED_AMT) AS TOTAL_ALLOCATED
+    FROM EDW_CORE.PAYMENT_ALLOCATION_DETAIL
+    WHERE ALLOCATION_DT = DATE - 1
+    GROUP BY PAYMENT_ID
+) a ON p.PAYMENT_ID = a.PAYMENT_ID
+WHERE p.PAYMENT_AMT <> COALESCE(a.TOTAL_ALLOCATED, 0);
+
+/* Collect stats */
+COLLECT STATISTICS ON EDW_CORE.PAYMENT_ALLOCATION_DETAIL COLUMN (PAYMENT_ID);
+COLLECT STATISTICS ON EDW_CORE.PAYMENT_ALLOCATION_DETAIL COLUMN (LOAN_ID, ALLOCATION_DT);
+
+.LOGOFF;
+.QUIT 0;

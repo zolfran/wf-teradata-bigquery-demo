@@ -1,0 +1,53 @@
+/**********************************************************************
+ * Job: LOAD_ACCT_TXNS_DAILY
+ * Difficulty: EASY
+ * Description: Daily incremental load of account transactions.
+ *              Reads from staging, aggregates by account+date, 
+ *              and inserts into the daily summary fact table.
+ * Schedule: Daily at 06:00 UTC
+ * Source: EDW_STG.TXN_DETAIL_STG
+ * Target: EDW_CORE.ACCT_TXNS_DAILY
+ **********************************************************************/
+
+.LOGON ${TDSERVER}/${TDUSER},${TDPASSWORD};
+
+DATABASE EDW_CORE;
+
+.SET ERRORLEVEL 3807 SEVERITY 0;
+
+/* Step 1: Delete today's data if re-running (idempotent) */
+DELETE FROM EDW_CORE.ACCT_TXNS_DAILY
+WHERE TXN_DT = DATE - 1;
+
+.IF ERRORCODE <> 0 THEN .QUIT 12;
+
+/* Step 2: Aggregate staging transactions and insert */
+INSERT INTO EDW_CORE.ACCT_TXNS_DAILY
+(ACCT_ID, TXN_DT, TXN_TYPE_CD, TXN_CNT, TXN_AMT, 
+ DEBIT_AMT, CREDIT_AMT, NET_AMT, LOAD_DT, LOAD_TS)
+SEL
+    s.ACCT_ID,
+    s.TXN_DT,
+    s.TXN_TYPE_CD,
+    COUNT(*) AS TXN_CNT,
+    SUM(s.TXN_AMT) AS TXN_AMT,
+    SUM(CASE WHEN s.TXN_AMT < 0 THEN ABS(s.TXN_AMT) ELSE 0 END) AS DEBIT_AMT,
+    SUM(CASE WHEN s.TXN_AMT >= 0 THEN s.TXN_AMT ELSE 0 END) AS CREDIT_AMT,
+    SUM(s.TXN_AMT) AS NET_AMT,
+    DATE AS LOAD_DT,
+    CURRENT_TIMESTAMP(6) AS LOAD_TS
+FROM EDW_STG.TXN_DETAIL_STG s
+WHERE s.TXN_DT = DATE - 1
+  AND s.TXN_STATUS_CD = 'C'  /* Completed transactions only */
+GROUP BY 1, 2, 3;
+
+.IF ERRORCODE <> 0 THEN .QUIT 12;
+
+/* Step 3: Collect stats */
+COLLECT STATISTICS ON EDW_CORE.ACCT_TXNS_DAILY COLUMN (ACCT_ID);
+COLLECT STATISTICS ON EDW_CORE.ACCT_TXNS_DAILY COLUMN (TXN_DT);
+
+.IF ERRORCODE <> 0 THEN .QUIT 4;
+
+.LOGOFF;
+.QUIT 0;

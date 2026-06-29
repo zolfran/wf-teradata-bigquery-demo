@@ -1,0 +1,178 @@
+/**********************************************************************
+ * Job: BUILD_RISK_EXPOSURE_SUMMARY
+ * Difficulty: HARD
+ * Description: Builds the credit risk exposure datamart from loan
+ *              portfolio, collateral, and provision tables.
+ *              Includes weighted average calculations, delinquency
+ *              bucketing, ECL computation, and multi-step 
+ *              transformation with error handling.
+ * Schedule: 2nd business day of each month at 10:00 UTC
+ * Sources: EDW_CORE.LOAN_PORTFOLIO_MONTHLY, EDW_STG.PROVISION_STG,
+ *          EDW_STG.ECL_MODEL_OUTPUT, EDW_CORE.CUST_DIM
+ * Target: EDW_DM.RISK_EXPOSURE_SUMMARY
+ * Dependencies: LOAD_LOAN_PORTFOLIO_MONTHLY must complete first
+ **********************************************************************/
+
+.LOGON ${TDSERVER}/${TDUSER},${TDPASSWORD};
+
+DATABASE EDW_DM;
+
+.SET ERRORLEVEL 3807 SEVERITY 0;
+
+/* ============================================================
+   STEP 1: Determine reporting period
+   ============================================================ */
+CREATE VOLATILE TABLE VT_RPT_PARAMS AS (
+    SEL 
+        MAX(SNAPSHOT_DT) AS REPORT_DT,
+        ADD_MONTHS(MAX(SNAPSHOT_DT), -1) AS PREV_REPORT_DT
+    FROM EDW_CORE.LOAN_PORTFOLIO_MONTHLY
+) WITH DATA ON COMMIT PRESERVE ROWS;
+
+.IF ERRORCODE <> 0 THEN .QUIT 12;
+
+/* Validate: Ensure portfolio load has completed */
+SEL COUNT(*) AS LOAN_CNT FROM EDW_CORE.LOAN_PORTFOLIO_MONTHLY
+WHERE SNAPSHOT_DT = (SEL REPORT_DT FROM VT_RPT_PARAMS);
+
+.IF ACTIVITYCOUNT = 0 THEN .QUIT 8;
+
+/* ============================================================
+   STEP 2: Build intermediate aggregation with weighted metrics
+   ============================================================ */
+CREATE VOLATILE TABLE VT_EXPOSURE_DETAIL AS (
+    SEL
+        lp.REGION_CD,
+        lp.PRODUCT_CD,
+        lp.RISK_RATING_CD,
+        lp.LOAN_ID,
+        lp.OUTSTANDING_BAL,
+        lp.INTEREST_RATE,
+        lp.COLLATERAL_AMT,
+        lp.LTV_RATIO,
+        lp.DAYS_PAST_DUE,
+        lp.DELINQUENCY_CD,
+        /* Determine secured vs unsecured */
+        CASE 
+            WHEN lp.COLLATERAL_AMT >= lp.OUTSTANDING_BAL THEN lp.OUTSTANDING_BAL
+            ELSE ZEROIFNULL(lp.COLLATERAL_AMT)
+        END AS SECURED_PORTION,
+        CASE
+            WHEN lp.COLLATERAL_AMT >= lp.OUTSTANDING_BAL THEN 0
+            ELSE lp.OUTSTANDING_BAL - ZEROIFNULL(lp.COLLATERAL_AMT)
+        END AS UNSECURED_PORTION,
+        /* Pull ECL model output */
+        COALESCE(ecl.PD_12M, 0) AS PD_12M,
+        COALESCE(ecl.LGD, 0.45) AS LGD,  /* Default LGD if model missing */
+        COALESCE(ecl.EAD, lp.OUTSTANDING_BAL) AS EAD,
+        /* Provision lookup */
+        COALESCE(prov.PROVISION_AMT, 0) AS PROVISION_AMT
+    FROM EDW_CORE.LOAN_PORTFOLIO_MONTHLY lp
+    LEFT JOIN EDW_STG.ECL_MODEL_OUTPUT ecl
+        ON lp.LOAN_ID = ecl.LOAN_ID
+        AND ecl.MODEL_RUN_DT = (SEL REPORT_DT FROM VT_RPT_PARAMS)
+    LEFT JOIN EDW_STG.PROVISION_STG prov
+        ON lp.LOAN_ID = prov.LOAN_ID
+        AND prov.PROVISION_DT = (SEL REPORT_DT FROM VT_RPT_PARAMS)
+    WHERE lp.SNAPSHOT_DT = (SEL REPORT_DT FROM VT_RPT_PARAMS)
+) WITH DATA ON COMMIT PRESERVE ROWS;
+
+.IF ERRORCODE <> 0 THEN .QUIT 12;
+
+/* Create index on volatile table for performance */
+CREATE INDEX (REGION_CD, PRODUCT_CD, RISK_RATING_CD) ON VT_EXPOSURE_DETAIL;
+
+/* ============================================================
+   STEP 3: Delete target for the reporting period (idempotent)
+   ============================================================ */
+DELETE FROM EDW_DM.RISK_EXPOSURE_SUMMARY
+WHERE REPORT_DT = (SEL REPORT_DT FROM VT_RPT_PARAMS);
+
+.IF ERRORCODE <> 0 THEN .QUIT 12;
+
+/* ============================================================
+   STEP 4: Aggregate and insert into datamart
+   ============================================================ */
+INSERT INTO EDW_DM.RISK_EXPOSURE_SUMMARY
+SEL
+    (SEL REPORT_DT FROM VT_RPT_PARAMS) AS REPORT_DT,
+    d.REGION_CD,
+    d.PRODUCT_CD,
+    d.RISK_RATING_CD,
+    /* Exposure amounts */
+    SUM(d.OUTSTANDING_BAL) AS TOTAL_EXPOSURE_AMT,
+    SUM(d.SECURED_PORTION) AS SECURED_AMT,
+    SUM(d.UNSECURED_PORTION) AS UNSECURED_AMT,
+    /* Weighted averages */
+    CASE 
+        WHEN SUM(d.OUTSTANDING_BAL) > 0 THEN
+            SUM(d.INTEREST_RATE * d.OUTSTANDING_BAL) / SUM(d.OUTSTANDING_BAL)
+        ELSE 0.0000
+    END AS WEIGHTED_AVG_RATE,
+    CASE
+        WHEN SUM(d.OUTSTANDING_BAL) > 0 THEN
+            SUM(d.LTV_RATIO * d.OUTSTANDING_BAL) / SUM(d.OUTSTANDING_BAL)
+        ELSE 0.0000
+    END AS WEIGHTED_AVG_LTV,
+    /* Counts */
+    COUNT(*) AS LOAN_CNT,
+    SUM(CASE WHEN d.DELINQUENCY_CD = '30' THEN 1 ELSE 0 END) AS DELINQ_30_CNT,
+    SUM(CASE WHEN d.DELINQUENCY_CD = '60' THEN 1 ELSE 0 END) AS DELINQ_60_CNT,
+    SUM(CASE WHEN d.DELINQUENCY_CD = '90' THEN 1 ELSE 0 END) AS DELINQ_90_CNT,
+    /* Provisions and ECL */
+    SUM(d.PROVISION_AMT) AS PROVISION_AMT,
+    SUM(d.PD_12M * d.LGD * d.EAD) AS ECL_AMT,
+    /* Collateral coverage ratio */
+    CASE 
+        WHEN SUM(d.OUTSTANDING_BAL) > 0 THEN
+            SUM(d.COLLATERAL_AMT) / SUM(d.OUTSTANDING_BAL)
+        ELSE 0.0000
+    END AS COLLATERAL_COVERAGE,
+    /* Audit columns */
+    DATE AS LOAD_DT,
+    CURRENT_TIMESTAMP(6) AS LOAD_TS
+FROM VT_EXPOSURE_DETAIL d
+GROUP BY d.REGION_CD, d.PRODUCT_CD, d.RISK_RATING_CD;
+
+.IF ERRORCODE <> 0 THEN .QUIT 12;
+
+/* ============================================================
+   STEP 5: Validation checks
+   ============================================================ */
+
+/* Check 1: Total exposure must match sum of loan portfolio */
+CREATE VOLATILE TABLE VT_VALIDATION AS (
+    SEL
+        'EXPOSURE_RECONCILE' AS CHECK_NM,
+        SUM(OUTSTANDING_BAL) AS EXPECTED_AMT,
+        (SEL SUM(TOTAL_EXPOSURE_AMT) FROM EDW_DM.RISK_EXPOSURE_SUMMARY
+         WHERE REPORT_DT = (SEL REPORT_DT FROM VT_RPT_PARAMS)) AS ACTUAL_AMT
+    FROM EDW_CORE.LOAN_PORTFOLIO_MONTHLY
+    WHERE SNAPSHOT_DT = (SEL REPORT_DT FROM VT_RPT_PARAMS)
+) WITH DATA ON COMMIT PRESERVE ROWS;
+
+/* Check 2: Secured + Unsecured must equal Total */
+INSERT INTO VT_VALIDATION
+SEL
+    'SECURED_UNSECURED_CHECK' AS CHECK_NM,
+    SUM(TOTAL_EXPOSURE_AMT) AS EXPECTED_AMT,
+    SUM(SECURED_AMT + UNSECURED_AMT) AS ACTUAL_AMT
+FROM EDW_DM.RISK_EXPOSURE_SUMMARY
+WHERE REPORT_DT = (SEL REPORT_DT FROM VT_RPT_PARAMS);
+
+/* Report validation results */
+SEL CHECK_NM, EXPECTED_AMT, ACTUAL_AMT,
+    CASE WHEN EXPECTED_AMT = ACTUAL_AMT THEN 'PASS' ELSE 'FAIL' END AS RESULT
+FROM VT_VALIDATION;
+
+.IF ERRORCODE <> 0 THEN .QUIT 4;
+
+/* ============================================================
+   STEP 6: Collect statistics
+   ============================================================ */
+COLLECT STATISTICS ON EDW_DM.RISK_EXPOSURE_SUMMARY COLUMN (REPORT_DT);
+COLLECT STATISTICS ON EDW_DM.RISK_EXPOSURE_SUMMARY COLUMN (REGION_CD);
+COLLECT STATISTICS ON EDW_DM.RISK_EXPOSURE_SUMMARY COLUMN (REPORT_DT, REGION_CD, PRODUCT_CD, RISK_RATING_CD);
+
+.LOGOFF;
+.QUIT 0;

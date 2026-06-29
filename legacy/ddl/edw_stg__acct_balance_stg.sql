@@ -1,0 +1,23 @@
+-- Teradata DDL: EDW_STG.ACCT_BALANCE_STG
+-- Staging table for daily account balance feeds
+-- Difficulty: EASY
+
+CREATE MULTISET TABLE EDW_STG.ACCT_BALANCE_STG, NO FALLBACK,
+     NO BEFORE JOURNAL,
+     NO AFTER JOURNAL,
+     CHECKSUM = DEFAULT,
+     DEFAULT MERGEBLOCKRATIO
+     (
+      ACCT_ID          INTEGER NOT NULL,
+      BAL_DT           DATE FORMAT 'YYYY-MM-DD' NOT NULL,
+      LEDGER_BAL       DECIMAL(15,2),
+      AVAIL_BAL        DECIMAL(15,2),
+      HOLD_AMT         DECIMAL(15,2),
+      ACCT_STATUS_CD   CHAR(1) CHARACTER SET LATIN NOT CASESPECIFIC,
+      SRC_SYS_CD       CHAR(3) CHARACTER SET LATIN NOT CASESPECIFIC,
+      LOAD_DT          DATE FORMAT 'YYYY-MM-DD',
+      LOAD_TS          TIMESTAMP(6)
+     )
+PRIMARY INDEX (ACCT_ID, BAL_DT);
+
+COMMENT ON TABLE EDW_STG.ACCT_BALANCE_STG IS 'Staging table receiving daily balance snapshot from core banking.';
